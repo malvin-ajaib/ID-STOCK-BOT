@@ -1,0 +1,105 @@
+name: Stock Bot
+
+# Manually run one of the bot's three big features from the Actions tab:
+#   until  -> python main.py --code CODE --until PRICE --duration N
+#   fill   -> python main.py --code CODE --fill PRICE  --duration N
+#   random -> python main.py --code CODE --random [--balance] --duration N
+#
+# Credentials: the whole .env file is stored as ONE repository secret named
+# AJAIB_ENV (Settings -> Secrets and variables -> Actions). The job writes it to
+# .env on the runner; it is git-ignored and never committed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Feature to run"
+        required: true
+        type: choice
+        options:
+          - until
+          - fill
+          - random
+      code:
+        description: "Stock code (e.g. BMRI)"
+        required: true
+        type: string
+        default: BMRI
+      price:
+        description: "Target price — required for until / fill, ignored by random"
+        required: false
+        type: string
+      duration:
+        description: "Stop after N seconds (-1 = no limit, runs until the job is cancelled)"
+        required: true
+        type: string
+        default: "300"
+      balance:
+        description: "random only: use --balance (size each side to the bid/ask gap)"
+        required: false
+        type: boolean
+        default: false
+
+run-name: "${{ inputs.mode }} ${{ inputs.code }}${{ inputs.mode != 'random' && format(' @ {0}', inputs.price) || '' }} (${{ inputs.duration }}s)"
+
+jobs:
+  run:
+    runs-on: stg-qa-default
+    # GitHub cancels a job after this; covers the 300s default with room to spare.
+    # A --duration -1 run stops here at the latest, or when you cancel the job.
+    timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: "1"  # stream the bot's output live in the job log
+      # Inputs go through env, never interpolated straight into the script.
+      MODE: ${{ inputs.mode }}
+      CODE: ${{ inputs.code }}
+      PRICE: ${{ inputs.price }}
+      DURATION: ${{ inputs.duration }}
+      BALANCE: ${{ inputs.balance }}
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          if ! [[ "$CODE" =~ ^[A-Za-z0-9]+$ ]]; then
+            echo "::error::code must be letters/digits only (got '$CODE')"; exit 1
+          fi
+          if ! [[ "$DURATION" =~ ^-?[0-9]+$ ]]; then
+            echo "::error::duration must be a whole number of seconds, or -1 (got '$DURATION')"; exit 1
+          fi
+          if [[ "$MODE" != "random" ]] && ! [[ "$PRICE" =~ ^[0-9]+$ ]]; then
+            echo "::error::price is required for $MODE and must be a whole number (got '$PRICE')"; exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Write .env from secret
+        env:
+          AJAIB_ENV: ${{ secrets.AJAIB_ENV }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$AJAIB_ENV" ]]; then
+            echo "::error::Repository secret AJAIB_ENV is missing (paste your .env content into it)."; exit 1
+          fi
+          umask 077
+          printf '%s\n' "$AJAIB_ENV" > .env
+
+      - name: Set up Python venv
+        run: ./setup.sh
+
+      - name: Run bot
+        run: |
+          set -euo pipefail
+          CODE="$(printf '%s' "$CODE" | tr '[:lower:]' '[:upper:]')"  # bmri -> BMRI
+          args=(--code "$CODE" --duration "$DURATION")
+          case "$MODE" in
+            until)  args+=(--until "$PRICE") ;;
+            fill)   args+=(--fill "$PRICE") ;;
+            random) args+=(--random)
+                    if [[ "$BALANCE" == "true" ]]; then args+=(--balance); fi ;;
+          esac
+          echo "python main.py ${args[*]}"
+          ./venv/bin/python main.py "${args[@]}"
+
+      - name: Remove credentials and session
+        if: always()
+        run: rm -f .env .session.json api.logs

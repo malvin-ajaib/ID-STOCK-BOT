@@ -315,6 +315,23 @@ sell_bot = StockBot(account=config.ACCOUNT_SELL)  # act as account 2 explicitly
 sell_bot.boot()
 ```
 
+## Run from GitHub Actions
+
+`.github/workflows/stock-bot.yml` runs the bot on the **`stg-qa-default`** runner.
+Start it from **Actions → Stock Bot → Run workflow** and fill in:
+
+| Input | Used by | Notes |
+|---|---|---|
+| `mode` | all | `until`, `fill` or `random` |
+| `code` | all | Stock code, e.g. `BMRI` |
+| `price` | until, fill | Target price (required for those two, ignored by random) |
+| `duration` | all | Stop after N seconds (default `300`, `-1` = until the job is cancelled; the job itself times out at 6h) |
+| `balance` | random | Checked = `--random --balance` |
+
+**One-time setup:** add a repository secret **`AJAIB_ENV`** (Settings → Secrets and
+variables → Actions) containing your whole `.env` file. The job writes it to `.env`
+on the runner and deletes it (plus `.session.json` / `api.logs`) when it finishes.
+
 ## Project layout
 
 ```
