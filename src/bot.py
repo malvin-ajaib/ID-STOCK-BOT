@@ -433,6 +433,7 @@ class StockBot:
         poll_interval: float = 1.0,
         max_attempts: int = 100,
         counter_bot: "StockBot | None" = None,
+        duration: float | None = None,
     ) -> dict:
         """Walk the price toward ``target_price``, consuming the book level by level.
 
@@ -452,16 +453,22 @@ class StockBot:
           the exchange's max-tick rule.
 
         Stops when the reference reaches the target or after ``max_attempts``
-        orders. ``lot`` defaults to the volume at the best level each iteration
+        orders, or once ``duration`` seconds have passed (None = no time limit).
+        ``lot`` defaults to the volume at the best level each iteration
         (config.FALLBACK_LOT on an empty side); pass a number to fix it.
         """
         is_buy = side == "buy"
         step = 1 if is_buy else -1
+        deadline = time.monotonic() + duration if duration is not None else None
 
         attempts: list = []
         reached = False
+        timed_out = False
 
         for _ in range(max_attempts):
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                break
             orderbook = self.get_orderbook(code)
             reference, arb, ara = self._price_and_band(code, orderbook, side)
             target = _clamp_price(target_price, arb, ara)
@@ -537,7 +544,8 @@ class StockBot:
                 f"(attempt {len(attempts)})"
             )
             time.sleep(poll_interval)
-        else:
+
+        if not reached:  # stopped by max_attempts or time — check where it landed
             reference, arb, ara = self._price_and_band(code, self.get_orderbook(code), side)
             target = _clamp_price(target_price, arb, ara)
             reached = (reference >= target) if is_buy else (reference <= target)
@@ -546,6 +554,7 @@ class StockBot:
             "code": code,
             "target_price": target_price,
             "reached": reached,
+            "timed_out": timed_out and not reached,
             "orders_placed": len(attempts),
             "attempts": attempts,
         }
@@ -559,6 +568,7 @@ class StockBot:
         poll_interval: float = 1.0,
         max_attempts: int = 100,
         counter_bot: "StockBot | None" = None,
+        duration: float | None = None,
     ) -> dict:
         """Lift the best ask to ``target_price``, walking it up tick by tick.
 
@@ -569,7 +579,7 @@ class StockBot:
         return self._until(
             code, target_price, "buy", lot,
             poll_interval=poll_interval, max_attempts=max_attempts,
-            counter_bot=counter_bot,
+            counter_bot=counter_bot, duration=duration,
         )
 
     def sell_ticks_below_bid(self, code: str, lot: int, ticks: int = 5) -> dict:
@@ -599,6 +609,7 @@ class StockBot:
         poll_interval: float = 1.0,
         max_attempts: int = 100,
         counter_bot: "StockBot | None" = None,
+        duration: float | None = None,
     ) -> dict:
         """Push the best bid down to ``target_price``, walking it down tick by tick.
 
@@ -609,7 +620,7 @@ class StockBot:
         return self._until(
             code, target_price, "sell", lot,
             poll_interval=poll_interval, max_attempts=max_attempts,
-            counter_bot=counter_bot,
+            counter_bot=counter_bot, duration=duration,
         )
 
     def fill_orderbook(
@@ -619,6 +630,7 @@ class StockBot:
         side: str,
         *,
         max_orders: int | None = None,
+        duration: float | None = None,
     ) -> dict:
         """Rest one order at every tick between the current price and ``fill_price``.
 
@@ -630,7 +642,8 @@ class StockBot:
         Each order uses a random lot in [FILL_LOT_MIN, FILL_LOT_MAX] (capped at
         MAX_LOT_PER_ORDER). ``fill_price`` is clamped to the ARA/ARB band, so a
         target beyond the band fills only up to the band edge. The walk stops at
-        the (clamped) target or after ``max_orders`` orders (config.FILL_MAX_ORDERS).
+        the (clamped) target, after ``max_orders`` orders (config.FILL_MAX_ORDERS),
+        or once ``duration`` seconds have passed (None = no time limit).
 
         Sells go through place_sell (portfolio top-up guard); buys through buy().
         """
@@ -641,9 +654,15 @@ class StockBot:
         target = _clamp_price(fill_price, arb, ara)
         step = 1 if side == "sell" else -1
 
+        deadline = time.monotonic() + duration if duration is not None else None
+        timed_out = False
+
         orders: list = []
         price = add_ticks(current, step)  # start one tick off the current price
         for _ in range(max_orders):
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                break
             past_target = price > target if side == "sell" else price < target
             if past_target:
                 break
@@ -666,6 +685,7 @@ class StockBot:
             "side": side.upper(),
             "current": current,
             "fill_price": target,
+            "timed_out": timed_out,
             "orders_placed": len(orders),
             "orders": orders,
         }

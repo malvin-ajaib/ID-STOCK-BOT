@@ -44,6 +44,9 @@ python main.py --code BMRI --random
 
 # BALANCED random: same, but each side adds depth sized to the bid/ask gap
 python main.py --code BMRI --random --balance
+python main.py --code BMRI --random --balance --duration 60   # stop after 60s
+python main.py --code BMRI --random --balance --duration -1   # no limit, Ctrl+C
+# --random / --until / --fill all stop after 300s unless --duration says otherwise
 
 # Force a fresh login (all runs log in fresh anyway)
 python main.py --code BMRI --force-login
@@ -68,6 +71,7 @@ python main.py --help
 | `--fill` | — | fill mode | Target price; rest an order at every tick from the current price to it (sell up / buy down). Direction + account automatic |
 | `--random` | off | random mode | Parallel random buy+sell until Ctrl+C |
 | `--balance` | off | random mode | With `--random`: size each side to the bid/ask volume gap to balance the book |
+| `--duration` | `300` | random / until / fill | Stop automatically after N seconds. `-1` = no limit (run until Ctrl+C) |
 | `--force-login` | off | all | Re-authenticate explicitly |
 
 Functions not on the CLI (`get_all_orders`, `cancel_order`, `cancel_all_orders`,

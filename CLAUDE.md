@@ -113,7 +113,15 @@ two daemon threads — buy on account 1, sell on account 2 — each placing one
 random order every `RANDOM_INTERVAL_SECONDS`. `random_buy`/`random_sell` pick a
 random ±`RANDOM_TICKS_MIN..MAX` tick offset off the best ask/bid and a random lot
 in `[RANDOM_LOT_MIN, RANDOM_LOT_MAX]` (all env-driven). Each bot has its own
-client/session (thread-safe); Ctrl+C sets a stop `Event` and joins. Random sells
+client/session (thread-safe); Ctrl+C — or the `--duration` time limit
+elapsing — sets a stop `Event` and joins.
+
+### Time limit (`--duration`)
+`--random`, `--until` and `--fill` stop after `--duration` seconds (default
+**300**); a negative value (`-1`) means no limit (run until Ctrl+C). main.py
+turns it into `duration=None|float` for `run_random_trading`, `_until` (via
+`buy_until_price`/`sell_until_price`) and `fill_orderbook`, which check a
+`time.monotonic()` deadline before each order and report `timed_out`. Random sells
 still go through `ensure_sellable_lot` (top-up).
 
 ### Selling: portfolio check, top-up, liquidity-injection retry

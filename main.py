@@ -23,7 +23,16 @@ from src.bot import StockBot
 from src.client import ApiError
 
 
-def run_random_trading(code: str, balance: bool = False) -> int:
+def _duration_label(duration: float | None) -> str:
+    """Banner text for the --duration time limit (None = no limit)."""
+    if duration is None:
+        return "No time limit — Ctrl+C to stop."
+    return f"Time limit {duration:g}s (Ctrl+C to stop early)."
+
+
+def run_random_trading(
+    code: str, balance: bool = False, duration: float | None = None
+) -> int:
     """Random-order mode: buy (account 1) and sell (account 2) in parallel threads.
 
     Default: each thread places one random order (±1-5 ticks off the reference,
@@ -32,6 +41,9 @@ def run_random_trading(code: str, balance: bool = False) -> int:
     ``balance=True`` (--balance): each thread instead provides liquidity on its
     own side, sizing the order to how far that side trails the other, so the
     book's bid/ask depth converges toward balance.
+
+    ``duration`` (--duration): stop on its own after this many seconds, same as
+    Ctrl+C. None = run until interrupted (--duration -1).
     """
     buy_bot = StockBot(account=config.ACCOUNT_BUY)
     sell_bot = StockBot(account=config.ACCOUNT_SELL)
@@ -46,7 +58,8 @@ def run_random_trading(code: str, balance: bool = False) -> int:
     print(
         f"{mode} trading {code}: lot {config.RANDOM_LOT_MIN}-{config.RANDOM_LOT_MAX}, "
         f"±{config.RANDOM_TICKS_MIN}-{config.RANDOM_TICKS_MAX} ticks, every "
-        f"{config.RANDOM_INTERVAL_SECONDS}s. Ctrl+C to stop.\n"
+        f"{config.RANDOM_INTERVAL_SECONDS}s. "
+        + _duration_label(duration) + "\n"
     )
 
     buy_action = "balanced_random_buy" if balance else "random_buy"
@@ -77,8 +90,13 @@ def run_random_trading(code: str, balance: bool = False) -> int:
     for t in threads:
         t.start()
 
+    deadline = time.monotonic() + duration if duration is not None else None
     try:
         while any(t.is_alive() for t in threads):
+            if deadline is not None and time.monotonic() >= deadline:
+                print(f"\n{duration:g}s elapsed — stopping…")
+                stop.set()
+                break
             time.sleep(0.5)
     except KeyboardInterrupt:
         print("\nStopping…")
@@ -94,6 +112,7 @@ def run_until(
     lot: int | None,
     poll_interval: float,
     max_attempts: int,
+    duration: float | None = None,
 ) -> int:
     """Move the market price to ``target``, picking the direction automatically.
 
@@ -140,7 +159,7 @@ def run_until(
 
     print(
         f"{code}: current {current} -> target {target}: {side.upper()}-until "
-        f"(tick by tick, counter orders as needed).\n"
+        f"(tick by tick, counter orders as needed). {_duration_label(duration)}\n"
     )
     until_fn = bot.buy_until_price if side == "buy" else bot.sell_until_price
     try:
@@ -151,13 +170,19 @@ def run_until(
             poll_interval=poll_interval,
             max_attempts=max_attempts,
             counter_bot=counter_bot,
+            duration=duration,
         )
     except ApiError as exc:
         print(f"[{side}-until failed] {exc}", file=sys.stderr)
         print(f"  response body: {exc.body}", file=sys.stderr)
         return 1
 
-    status = "reached" if result["reached"] else "NOT reached (cap hit)"
+    if result["reached"]:
+        status = "reached"
+    elif result["timed_out"]:
+        status = f"NOT reached ({duration:g}s time limit)"
+    else:
+        status = "NOT reached (--max-attempts cap hit)"
     print(
         f"\n{code}: {side} target {result['target_price']} {status} after "
         f"{result['orders_placed']} order(s)."
@@ -165,7 +190,7 @@ def run_until(
     return 0
 
 
-def run_fill(code: str, fill_price: int) -> int:
+def run_fill(code: str, fill_price: int, duration: float | None = None) -> int:
     """Fill one side of the order book tick-by-tick toward ``fill_price``.
 
     Direction is decided from the current price (price-detail API):
@@ -200,18 +225,21 @@ def run_fill(code: str, fill_price: int) -> int:
 
     print(
         f"{code}: current {current} -> fill {fill_price}: {side.upper()} at every "
-        f"tick, lot {config.FILL_LOT_MIN}-{config.FILL_LOT_MAX}.\n"
+        f"tick, lot {config.FILL_LOT_MIN}-{config.FILL_LOT_MAX}. "
+        f"{_duration_label(duration)}\n"
     )
     try:
-        result = bot.fill_orderbook(code, fill_price, side=side)
+        result = bot.fill_orderbook(code, fill_price, side=side, duration=duration)
     except ApiError as exc:
         print(f"[fill failed] {exc}", file=sys.stderr)
         print(f"  response body: {exc.body}", file=sys.stderr)
         return 1
 
     print(
-        f"\n{code}: filled {result['side']} from {result['current']} to "
-        f"{result['fill_price']} with {result['orders_placed']} order(s)."
+        f"\n{code}: filled {result['side']} from {result['current']} "
+        + ("toward" if result["timed_out"] else "to")
+        + f" {result['fill_price']} with {result['orders_placed']} order(s)."
+        + (f" Stopped early: {duration:g}s time limit." if result["timed_out"] else "")
     )
     return 0
 
@@ -293,23 +321,35 @@ def main() -> int:
         help="With --random: provide liquidity on each side, sized to the "
         "bid/ask volume gap, so the order book converges toward balance.",
     )
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=300,
+        help="With --random / --until / --fill: stop automatically after this "
+        "many seconds (default 300). Use -1 to run until Ctrl+C.",
+    )
     args = parser.parse_args()
+    # Negative --duration (e.g. -1) = no time limit.
+    duration = None if args.duration < 0 else args.duration
 
     # Until mode: move the price to a target. Direction (buy up / sell down) and
     # the accounts are decided from the current price, so --side is not used.
     if args.until is not None:
         return run_until(
-            args.code, args.until, args.lot, args.interval, args.max_attempts
+            args.code, args.until, args.lot, args.interval, args.max_attempts,
+            duration=duration,
         )
 
     # Fill mode: walk the book tick-by-tick toward a target price. Direction and
     # account are decided from the current price, so it needs only code + target.
     if args.fill is not None:
-        return run_fill(args.code, args.fill)
+        return run_fill(args.code, args.fill, duration=duration)
 
     # Random mode: parallel buy/sell threads, needs only the stock code.
     if args.random:
-        return run_random_trading(args.code, balance=args.balance)
+        return run_random_trading(
+            args.code, balance=args.balance, duration=duration
+        )
 
     # Account 1 (buy) or account 2 (sell), chosen by --side.
     account = config.account_for(args.side)
