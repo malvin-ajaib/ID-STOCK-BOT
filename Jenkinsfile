@@ -7,7 +7,13 @@
 //
 // Credentials: upload your .env as a Jenkins "Secret file" credential with ID
 // `ajaib-stock-bot-env`. The build copies it to .env in the workspace and
-// deletes it (plus .session.json / api.logs) when the build ends.
+// deletes it (plus api.logs) when the build ends.
+//
+// Concurrent builds: allowed. Each build has its own workspace, but they all
+// share ONE login session file on the agent (AJAIB_SESSION_FILE, outside the
+// workspace) guarded by a file lock, so the first build logs in and the others
+// reuse that session instead of logging in again and kicking each other out.
+// The shared file is kept between builds (it holds tokens; mode 600).
 //
 // Requires the "Active Choices" plugin (uno-choice). The mode-specific fields
 // live in ONE reactive parameter, OPTIONS, that re-renders when MODE changes, so
@@ -80,20 +86,23 @@ PARSE_OPTIONS = '''
 pipeline {
     // Change to `agent { label 'your-agent-label' }` to pin a specific agent.
     // The agent needs python3 and network access to the Ajaib staging hosts.
+    // Concurrent builds share a session only on the same agent (the session file
+    // lives on the agent's disk), so pin one agent if Jenkins has several.
     agent any
 
     options {
         // Hard cap; also what stops a duration -1 run if nobody aborts it.
         timeout(time: 2, unit: 'HOURS')
         timestamps()
-        // Concurrent runs would each log in fresh and could kick each other's session.
-        disableConcurrentBuilds()
     }
 
     environment {
         PYTHONUNBUFFERED = '1'  // stream the bot's output live in the console
         // System Python on the agent (no venv). Point at another interpreter if needed.
         PYTHON = 'python3'
+        // One session file shared by all builds on this agent (outside the
+        // workspace; `~` is expanded by the bot). Real env wins over .env.
+        AJAIB_SESSION_FILE = '~/.ajaib-stock-bot/session.json'
     }
 
     stages {
@@ -192,7 +201,9 @@ pipeline {
 
     post {
         always {
-            sh 'rm -f .env .session.json api.logs get-pip.py'
+            // The shared session file (AJAIB_SESSION_FILE) is NOT deleted: other
+            // builds may be using it, and the next build reuses it.
+            sh 'rm -f .env api.logs get-pip.py'
         }
     }
 }

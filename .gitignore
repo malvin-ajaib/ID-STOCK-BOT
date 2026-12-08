@@ -1,6 +1,8 @@
 # Secrets & local state
 .env
 .session.json
+.session.json.lock
+.session.json.*.tmp
 api.logs
 
 # Python
