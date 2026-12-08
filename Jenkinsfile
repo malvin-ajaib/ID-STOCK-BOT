@@ -1,4 +1,4 @@
-// Run one of the bot's three big features from Jenkins ("Build with Parameters"):
+// Run one of the bot's features from Jenkins ("Build with Parameters"):
 //   until  -> python main.py --code CODE --until PRICE --duration N
 //   fill   -> python main.py --code CODE --fill PRICE  --duration N
 //   random -> python main.py --code CODE --random [--balance] --duration N
@@ -9,87 +9,73 @@
 // `ajaib-stock-bot-env`. The build copies it to .env in the workspace and
 // deletes it (plus .session.json / api.logs) when the build ends.
 //
-// Requires the "Active Choices" plugin (uno-choice): PRICE only shows an input
-// for until / fill / order, BALANCE only for random, SIDE and LOT only for order. A hidden parameter still shows its
-// name in the form, just without an input.
+// Requires the "Active Choices" plugin (uno-choice). The mode-specific fields
+// live in ONE reactive parameter, OPTIONS, that re-renders when MODE changes, so
+// only the fields the chosen mode uses are shown:
+//   until / fill -> Price, Duration
+//   random       -> Balance, Duration
+//   order        -> Side, Price, Lot
+// Each field is an input named "value"; Active Choices submits them as one
+// comma-joined string in that order, which PARSE_OPTIONS below splits back up.
 
-// Parameters are defined here (not in the declarative `parameters {}` block) so
-// they can use Active Choices reactive parameters.
 properties([
     parameters([
         choice(name: 'MODE', choices: ['until', 'fill', 'random', 'order'], description: 'Feature to run'),
         string(name: 'CODE', defaultValue: 'BMRI', description: 'Stock code (e.g. BMRI)'),
-        // PRICE: a text box for until / fill / order, nothing for random.
         [$class: 'DynamicReferenceParameter',
-            name: 'PRICE',
-            description: 'Target price (until / fill) or order price (order)',
+            name: 'OPTIONS',
+            description: 'Settings for the selected MODE',
             choiceType: 'ET_FORMATTED_HTML',
             omitValueField: true,
             referencedParameters: 'MODE',
             script: [$class: 'GroovyScript',
                 fallbackScript: [classpath: [], sandbox: true,
-                    script: '''return "<input name='value' type='text' class='jenkins-input'>"'''],
+                    script: '''return "<input name='value' type='text' class='jenkins-input' placeholder='price,duration'>"'''],
                 script: [classpath: [], sandbox: true, script: '''
-                    if (MODE == "until" || MODE == "fill" || MODE == "order") {
-                        return "<input name='value' type='text' class='jenkins-input'>"
+                    def field = { label, help, input ->
+                        "<div style='margin-bottom:16px'>" +
+                        "<div class='jenkins-form-label'>" + label + "</div>" +
+                        "<div class='jenkins-form-description'>" + help + "</div>" +
+                        input + "</div>"
                     }
-                    return "<input name='value' type='hidden' value=''><style>.jenkins-form-item:has(input[name='name'][value='PRICE']){display:none}</style>"
-                ''']]],
-        // SIDE: buy / sell dropdown, order only.
-        [$class: 'DynamicReferenceParameter',
-            name: 'SIDE',
-            description: 'buy (account 1) or sell (account 2) (order)',
-            choiceType: 'ET_FORMATTED_HTML',
-            omitValueField: true,
-            referencedParameters: 'MODE',
-            script: [$class: 'GroovyScript',
-                fallbackScript: [classpath: [], sandbox: true,
-                    script: '''return "<input name='value' type='hidden' value='buy'>"'''],
-                script: [classpath: [], sandbox: true, script: '''
-                    if (MODE == "order") {
-                        return "<select name='value' class='jenkins-select__input'>" +
-                               "<option value='buy'>buy</option>" +
-                               "<option value='sell'>sell</option></select>"
+                    def text = { value, placeholder ->
+                        "<input name='value' type='text' class='jenkins-input' value='" + value +
+                        "' placeholder='" + placeholder + "'>"
                     }
-                    return "<input name='value' type='hidden' value='buy'><style>.jenkins-form-item:has(input[name='name'][value='SIDE']){display:none}</style>"
-                ''']]],
-        // LOT: lot size, order only (above 50000 is split into chunks by the bot).
-        [$class: 'DynamicReferenceParameter',
-            name: 'LOT',
-            description: 'Lots to order (order; above 50000 is auto-split)',
-            choiceType: 'ET_FORMATTED_HTML',
-            omitValueField: true,
-            referencedParameters: 'MODE',
-            script: [$class: 'GroovyScript',
-                fallbackScript: [classpath: [], sandbox: true,
-                    script: '''return "<input name='value' type='hidden' value='1'>"'''],
-                script: [classpath: [], sandbox: true, script: '''
-                    if (MODE == "order") {
-                        return "<input name='value' type='text' class='jenkins-input' value='1'>"
+                    def select = { options ->
+                        "<select name='value' class='jenkins-select__input'>" +
+                        options.collect { "<option value='" + it + "'>" + it + "</option>" }.join("") +
+                        "</select>"
                     }
-                    return "<input name='value' type='hidden' value='1'><style>.jenkins-form-item:has(input[name='name'][value='LOT']){display:none}</style>"
-                ''']]],
-        string(name: 'DURATION', defaultValue: '300', description: 'Stop after N seconds (-1 = no limit; ignored by order)'),
-        // BALANCE: a true/false dropdown for random, nothing for until / fill.
-        [$class: 'DynamicReferenceParameter',
-            name: 'BALANCE',
-            description: 'Use --balance (random)',
-            choiceType: 'ET_FORMATTED_HTML',
-            omitValueField: true,
-            referencedParameters: 'MODE',
-            script: [$class: 'GroovyScript',
-                fallbackScript: [classpath: [], sandbox: true,
-                    script: '''return "<input name='value' type='hidden' value='false'>"'''],
-                script: [classpath: [], sandbox: true, script: '''
+                    def duration = field("Duration", "Stop after N seconds (-1 = no limit, runs until the build is aborted)", text("300", ""))
+
                     if (MODE == "random") {
-                        return "<select name='value' class='jenkins-select__input'>" +
-                               "<option value='false'>false</option>" +
-                               "<option value='true'>true</option></select>"
+                        return field("Balance", "Use --balance (size each side to the bid/ask gap)", select(["false", "true"])) +
+                               duration
                     }
-                    return "<input name='value' type='hidden' value='false'><style>.jenkins-form-item:has(input[name='name'][value='BALANCE']){display:none}</style>"
+                    if (MODE == "order") {
+                        return field("Side", "buy (account 1) or sell (account 2)", select(["buy", "sell"])) +
+                               field("Price", "Exact order price", text("", "e.g. 4300")) +
+                               field("Lot", "Lots to order (above 50000 is split into chunks)", text("1", ""))
+                    }
+                    // until / fill
+                    return field("Price", "Target price", text("", "e.g. 4300")) + duration
                 ''']]],
     ])
 ])
+
+// Splits OPTIONS into the per-mode variables (shared by both shell steps).
+// No `def`: a script-binding variable, so the pipeline steps below can read it.
+PARSE_OPTIONS = '''
+    IFS=',' read -r O1 O2 O3 <<< "${OPTIONS:-}" || true
+    O1="${O1// /}"; O2="${O2// /}"; O3="${O3// /}"
+    PRICE=""; DURATION=""; BALANCE="false"; SIDE=""; LOT=""
+    case "$MODE" in
+      until|fill) PRICE="$O1"; DURATION="$O2" ;;
+      random)     BALANCE="$O1"; DURATION="$O2" ;;
+      order)      SIDE="$O1"; PRICE="$O2"; LOT="$O3" ;;
+    esac
+'''
 
 pipeline {
     // Change to `agent { label 'your-agent-label' }` to pin a specific agent.
@@ -97,7 +83,7 @@ pipeline {
     agent any
 
     options {
-        // Hard cap; also what stops a DURATION=-1 run if nobody aborts it.
+        // Hard cap; also what stops a duration -1 run if nobody aborts it.
         timeout(time: 2, unit: 'HOURS')
         timestamps()
         // Two runs of the same job would share one workspace .env / venv.
@@ -112,39 +98,33 @@ pipeline {
         stage('Validate inputs') {
             steps {
                 script {
-                    // BALANCE arrives as the string 'true' / 'false'.
-                    def name = "#${env.BUILD_NUMBER} ${params.MODE} ${params.CODE}"
-                    if (params.MODE == 'order') {
-                        name += " ${params.SIDE} ${params.LOT} lot @ ${params.PRICE}"
-                    } else if (params.MODE == 'random') {
-                        name += (params.BALANCE == 'true' ? ' balance' : '') + " (${params.DURATION}s)"
-                    } else {
-                        name += " @ ${params.PRICE} (${params.DURATION}s)"
-                    }
-                    currentBuild.displayName = name
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.MODE} ${params.CODE} [${params.OPTIONS}]"
                 }
                 // Single-quoted: parameters are read from env by the shell, never
                 // interpolated by Groovy into the script.
-                sh '''#!/bin/bash
-                    set -euo pipefail
+                sh('#!/bin/bash\nset -euo pipefail\n' + PARSE_OPTIONS + '''
+                    echo "MODE=$MODE OPTIONS='${OPTIONS:-}'"
                     if ! [[ "$CODE" =~ ^[A-Za-z0-9]+$ ]]; then
                       echo "ERROR: CODE must be letters/digits only (got '$CODE')"; exit 1
                     fi
-                    if ! [[ "$DURATION" =~ ^-?[0-9]+$ ]]; then
-                      echo "ERROR: DURATION must be a whole number of seconds, or -1 (got '$DURATION')"; exit 1
+                    if [[ "$MODE" != "random" ]] && ! [[ "$PRICE" =~ ^[0-9]+$ ]]; then
+                      echo "ERROR: Price is required for $MODE and must be a whole number (got '$PRICE')"; exit 1
                     fi
-                    if [[ "$MODE" != "random" ]] && ! [[ "${PRICE:-}" =~ ^[0-9]+$ ]]; then
-                      echo "ERROR: PRICE is required for $MODE and must be a whole number (got '${PRICE:-}')"; exit 1
+                    if [[ "$MODE" != "order" ]] && ! [[ "$DURATION" =~ ^-?[0-9]+$ ]]; then
+                      echo "ERROR: Duration must be a whole number of seconds, or -1 (got '$DURATION')"; exit 1
+                    fi
+                    if [[ "$MODE" == "random" && "$BALANCE" != "true" && "$BALANCE" != "false" ]]; then
+                      echo "ERROR: Balance must be true or false (got '$BALANCE')"; exit 1
                     fi
                     if [[ "$MODE" == "order" ]]; then
-                      if [[ "${SIDE:-}" != "buy" && "${SIDE:-}" != "sell" ]]; then
-                        echo "ERROR: SIDE must be buy or sell (got '${SIDE:-}')"; exit 1
+                      if [[ "$SIDE" != "buy" && "$SIDE" != "sell" ]]; then
+                        echo "ERROR: Side must be buy or sell (got '$SIDE')"; exit 1
                       fi
-                      if ! [[ "${LOT:-}" =~ ^[1-9][0-9]*$ ]]; then
-                        echo "ERROR: LOT must be a whole number >= 1 (got '${LOT:-}')"; exit 1
+                      if ! [[ "$LOT" =~ ^[1-9][0-9]*$ ]]; then
+                        echo "ERROR: Lot must be a whole number >= 1 (got '$LOT')"; exit 1
                       fi
                     fi
-                '''
+                ''')
             }
         }
 
@@ -157,8 +137,7 @@ pipeline {
         stage('Run bot') {
             steps {
                 withCredentials([file(credentialsId: 'ajaib-stock-bot-env', variable: 'ENV_FILE')]) {
-                    sh '''#!/bin/bash
-                        set -euo pipefail
+                    sh('#!/bin/bash\nset -euo pipefail\n' + PARSE_OPTIONS + '''
                         umask 077
                         cp "$ENV_FILE" .env
 
@@ -168,12 +147,12 @@ pipeline {
                           until)  args+=(--until "$PRICE" --duration "$DURATION") ;;
                           fill)   args+=(--fill "$PRICE" --duration "$DURATION") ;;
                           random) args+=(--random --duration "$DURATION")
-                                  if [[ "${BALANCE:-false}" == "true" ]]; then args+=(--balance); fi ;;
+                                  if [[ "$BALANCE" == "true" ]]; then args+=(--balance); fi ;;
                           order)  args+=(--side "$SIDE" --price "$PRICE" --lot "$LOT") ;;
                         esac
                         echo "python main.py ${args[*]}"
                         ./venv/bin/python main.py "${args[@]}"
-                    '''
+                    ''')
                 }
             }
         }
