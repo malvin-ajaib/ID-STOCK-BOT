@@ -86,12 +86,14 @@ pipeline {
         // Hard cap; also what stops a duration -1 run if nobody aborts it.
         timeout(time: 2, unit: 'HOURS')
         timestamps()
-        // Two runs of the same job would share one workspace .env / venv.
+        // Concurrent runs would each log in fresh and could kick each other's session.
         disableConcurrentBuilds()
     }
 
     environment {
         PYTHONUNBUFFERED = '1'  // stream the bot's output live in the console
+        // System Python on the agent (no venv). Point at another interpreter if needed.
+        PYTHON = 'python3'
     }
 
     stages {
@@ -128,9 +130,22 @@ pipeline {
             }
         }
 
-        stage('Set up Python venv') {
+        stage('Install dependencies') {
             steps {
-                sh './setup.sh'
+                // No venv: use the agent's python3. Skip if requests + python-dotenv
+                // are already importable; else install them for the Jenkins user
+                // (--user), retrying with --break-system-packages on agents where
+                // pip refuses ("externally-managed-environment", Debian/Ubuntu).
+                sh '''#!/bin/bash
+                    set -euo pipefail
+                    "$PYTHON" --version
+                    if "$PYTHON" -c "import requests, dotenv" 2>/dev/null; then
+                      echo "requests + python-dotenv already installed"
+                      exit 0
+                    fi
+                    "$PYTHON" -m pip install --user -r requirements.txt \
+                      || "$PYTHON" -m pip install --user --break-system-packages -r requirements.txt
+                '''
             }
         }
 
@@ -150,8 +165,8 @@ pipeline {
                                   if [[ "$BALANCE" == "true" ]]; then args+=(--balance); fi ;;
                           order)  args+=(--side "$SIDE" --price "$PRICE" --lot "$LOT") ;;
                         esac
-                        echo "python main.py ${args[*]}"
-                        ./venv/bin/python main.py "${args[@]}"
+                        echo "$PYTHON main.py ${args[*]}"
+                        "$PYTHON" main.py "${args[@]}"
                     ''')
                 }
             }
