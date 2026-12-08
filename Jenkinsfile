@@ -33,7 +33,7 @@ properties([
                     if (MODE == "until" || MODE == "fill" || MODE == "order") {
                         return "<input name='value' type='text' class='jenkins-input'>"
                     }
-                    return "<input name='value' type='hidden' value=''>"
+                    return "<input name='value' type='hidden' value=''><style>.jenkins-form-item:has(input[name='name'][value='PRICE']){display:none}</style>"
                 ''']]],
         // SIDE: buy / sell dropdown, order only.
         [$class: 'DynamicReferenceParameter',
@@ -51,7 +51,7 @@ properties([
                                "<option value='buy'>buy</option>" +
                                "<option value='sell'>sell</option></select>"
                     }
-                    return "<input name='value' type='hidden' value='buy'>"
+                    return "<input name='value' type='hidden' value='buy'><style>.jenkins-form-item:has(input[name='name'][value='SIDE']){display:none}</style>"
                 ''']]],
         // LOT: lot size, order only (above 50000 is split into chunks by the bot).
         [$class: 'DynamicReferenceParameter',
@@ -67,7 +67,7 @@ properties([
                     if (MODE == "order") {
                         return "<input name='value' type='text' class='jenkins-input' value='1'>"
                     }
-                    return "<input name='value' type='hidden' value='1'>"
+                    return "<input name='value' type='hidden' value='1'><style>.jenkins-form-item:has(input[name='name'][value='LOT']){display:none}</style>"
                 ''']]],
         string(name: 'DURATION', defaultValue: '300', description: 'Stop after N seconds (-1 = no limit; ignored by order)'),
         // BALANCE: a true/false dropdown for random, nothing for until / fill.
@@ -86,7 +86,7 @@ properties([
                                "<option value='false'>false</option>" +
                                "<option value='true'>true</option></select>"
                     }
-                    return "<input name='value' type='hidden' value='false'>"
+                    return "<input name='value' type='hidden' value='false'><style>.jenkins-form-item:has(input[name='name'][value='BALANCE']){display:none}</style>"
                 ''']]],
     ])
 ])
