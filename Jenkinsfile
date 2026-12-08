@@ -1,8 +1,8 @@
 // Run one of the bot's features from Jenkins ("Build with Parameters"):
-//   until  -> python main.py --code CODE --until PRICE --duration N
-//   fill   -> python main.py --code CODE --fill PRICE  --duration N
-//   random -> python main.py --code CODE --random [--balance] --duration N
-//   order  -> python main.py --code CODE --side SIDE --price PRICE --lot LOT
+//   until  -> python3 main.py --code CODE --until PRICE --duration N
+//   fill   -> python3 main.py --code CODE --fill PRICE  --duration N
+//   random -> python3 main.py --code CODE --random [--balance] --duration N
+//   order  -> python3 main.py --code CODE --side SIDE --price PRICE --lot LOT
 //             (one order at an exact price; >50000 lot is auto-split into chunks)
 //
 // Credentials: upload your .env as a Jenkins "Secret file" credential with ID
@@ -136,6 +136,9 @@ pipeline {
                 // are already importable; else install them for the Jenkins user
                 // (--user), retrying with --break-system-packages on agents where
                 // pip refuses ("externally-managed-environment", Debian/Ubuntu).
+                // If the agent has no pip at all (Ubuntu without python3-pip), pip
+                // is bootstrapped once for the Jenkins user with the official
+                // get-pip.py; later builds reuse it from ~/.local.
                 sh '''#!/bin/bash
                     set -euo pipefail
                     "$PYTHON" --version
@@ -143,6 +146,20 @@ pipeline {
                       echo "requests + python-dotenv already installed"
                       exit 0
                     fi
+                    # Built-in pip installer first (no download); Ubuntu usually disables
+                    # it for the system python, so fall through to get-pip.py.
+                    if ! "$PYTHON" -m pip --version >/dev/null 2>&1; then
+                      echo "pip not found for $PYTHON - trying: $PYTHON -m ensurepip --user"
+                      "$PYTHON" -m ensurepip --user || true
+                    fi
+                    if ! "$PYTHON" -m pip --version >/dev/null 2>&1; then
+                      echo "pip still not found - bootstrapping it for this user (get-pip.py)"
+                      "$PYTHON" -c "import urllib.request; urllib.request.urlretrieve('https://bootstrap.pypa.io/get-pip.py', 'get-pip.py')"
+                      "$PYTHON" get-pip.py --user \
+                        || "$PYTHON" get-pip.py --user --break-system-packages
+                      rm -f get-pip.py
+                    fi
+                    "$PYTHON" -m pip --version
                     "$PYTHON" -m pip install --user -r requirements.txt \
                       || "$PYTHON" -m pip install --user --break-system-packages -r requirements.txt
                 '''
@@ -175,7 +192,7 @@ pipeline {
 
     post {
         always {
-            sh 'rm -f .env .session.json api.logs'
+            sh 'rm -f .env .session.json api.logs get-pip.py'
         }
     }
 }
