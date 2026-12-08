@@ -80,6 +80,26 @@ def _portfolio_lot(response: Any) -> int:
     return int(lot) if isinstance(lot, (int, float)) else 0
 
 
+def _within_band(orderbook: Any, arb: int, ara: int) -> dict:
+    """Order book with only the levels inside [ARB, ARA] (0 = that bound off).
+
+    Levels outside the auto-reject band can't trade (e.g. stale orders left
+    below today's ARB), so a flow that trades through the book must ignore them.
+    """
+    def keep(level: dict) -> bool:
+        price = level["price"]
+        return price >= arb and (ara <= 0 or price <= ara)
+
+    book: dict = {}
+    for side in ("ask", "bid"):
+        try:
+            levels = [lv for lv in _side_levels(orderbook, side) if keep(lv)]
+        except RuntimeError:
+            levels = []
+        book[side] = {"items": levels}
+    return {"result": book}
+
+
 def _clamp_price(price: int, arb: int, ara: int) -> int:
     """Keep an order price within the auto-reject band [ARB, ARA] (ARA 0 = none)."""
     price = max(price, arb)   # ARB = lower (Auto Reject Bawah)
@@ -220,6 +240,32 @@ class StockBot:
         except RuntimeError:
             reference = detail_price  # this side of the order book is empty
         return reference, arb, ara
+
+    def _until_state(self, code: str, side: str) -> tuple:
+        """(orderbook, touch, last, ARB, ARA, band_ignored) for the until loop.
+
+        ``last`` is the price-detail price — the market price the loop moves.
+        If the [ARB, ARA] band contains ``last``, the book is limited to that
+        band (levels outside it can't trade). If the band does NOT contain the
+        price, it doesn't describe this market (seen on staging: trades print
+        below the reported ARB), so it is ignored: no clamp, no filter
+        (ARB = ARA = 0) and ``band_ignored`` is True.
+        ``touch`` is the best level on the side we trade into (best ask for a
+        buy, best bid for a sell) or None.
+        """
+        orderbook = self.get_orderbook(code)
+        last, arb, ara = self._price_detail_band(code)
+        band_ignored = (arb > 0 and last < arb) or (ara > 0 and last > ara)
+        if band_ignored:
+            arb = ara = 0
+        else:
+            orderbook = _within_band(orderbook, arb, ara)
+        level_fn = _best_ask_level if side == "buy" else _best_bid_level
+        try:
+            touch = level_fn(orderbook)
+        except RuntimeError:
+            touch = None
+        return orderbook, touch, last, arb, ara, band_ignored
 
     # -- portfolio ----------------------------------------------------------
     def get_portfolio(self, ticker_code: str) -> Any:
@@ -443,8 +489,9 @@ class StockBot:
           is priced AT the best bid (sell) / best ask (buy). That consumes the
           touch level, the price walks one level toward the target, and because
           the order sits at the current price it can never trip the exchange's
-          max-tick rule. This repeats, walking tick by tick, until the touch
-          reaches the target.
+          max-tick rule. This repeats, walking tick by tick, until the price
+          reaches the target. Only a touch between the price and the target is
+          traded into; one beyond the target is left alone.
         * **Empty side** — with nothing to trade into, a move has to be
           manufactured: step ONE tick toward the target, place a COUNTER order
           on ``counter_bot`` (the opposite account) at that tick — a resting ask
@@ -452,61 +499,116 @@ class StockBot:
           prints there. One tick per order also keeps every order well inside
           the exchange's max-tick rule.
 
-        Stops when the reference reaches the target or after ``max_attempts``
-        orders, or once ``duration`` seconds have passed (None = no time limit).
+        Stops when the market price (price-detail ``price``) reaches the target,
+        after ``max_attempts`` orders, once ``duration`` seconds have passed
+        (None = no time limit), or when the price stops moving (stall guard).
         ``lot`` defaults to the volume at the best level each iteration
         (config.FALLBACK_LOT on an empty side); pass a number to fix it.
         """
         is_buy = side == "buy"
         step = 1 if is_buy else -1
         deadline = time.monotonic() + duration if duration is not None else None
+        touch_label, cmp, verb = (
+            ("best ask", "<", "buy") if is_buy else ("best bid", ">", "sell")
+        )
+
+        def at_target(price: int, target: int) -> bool:
+            return price >= target if is_buy else price <= target
 
         attempts: list = []
         reached = False
         timed_out = False
+        stalled = False
+        # Progress check: (last, touch price, touch volume) after each order. If
+        # it doesn't change for UNTIL_STALL_LIMIT orders in a row, the orders
+        # aren't trading — stop instead of piling up orders that never fill.
+        last_state = None
+        unchanged = 0
+        band_warned = False
 
         for _ in range(max_attempts):
             if deadline is not None and time.monotonic() >= deadline:
                 timed_out = True
                 break
-            orderbook = self.get_orderbook(code)
-            reference, arb, ara = self._price_and_band(code, orderbook, side)
+            orderbook, touch, last, arb, ara, band_ignored = self._until_state(code, side)
+            if band_ignored and not band_warned:
+                band_warned = True
+                print(
+                    f"{code}: price {last} is outside the price-detail band "
+                    f"(ARB/ARA) — ignoring the band for this run."
+                )
             target = _clamp_price(target_price, arb, ara)
-            if (reference >= target) if is_buy else (reference <= target):
+            # Done when the market PRICE (last) is at the target — not merely
+            # the touch: a resting ask at the target doesn't move the price.
+            if at_target(last, target):
                 reached = True
                 break
+
+            touch_price = int(touch["price"]) if touch else None
+            state = (last, touch_price, _level_lot(touch) if touch else None)
+            unchanged = unchanged + 1 if state == last_state else 0
+            last_state = state
+            if unchanged >= config.UNTIL_STALL_LIMIT:
+                stalled = True
+                print(
+                    f"{code}: price stuck at {last} for {config.UNTIL_STALL_LIMIT} "
+                    f"orders in a row — orders aren't trading; stopping."
+                )
+                break
+
+            # Trade INTO the touch when it lies between the price and the target
+            # (buy: best ask <= target; sell: best bid >= target): ordering at it
+            # consumes the level and prints a trade there, moving the price.
+            consume = touch_price is not None and (
+                touch_price <= target if is_buy else touch_price >= target
+            )
+            # The exchange rejects an order more than UNTIL_MAX_TICKS ticks from
+            # the current price: never price past `limit`. A touch beyond it
+            # can't be traded into yet — bridge toward it with counter steps.
+            limit = add_ticks(last, step * config.UNTIL_MAX_TICKS)
+            if consume and (touch_price > limit if is_buy else touch_price < limit):
+                consume = False
 
             # order_lot is what trades through (the level / counter volume); our
             # order adds RESIDUAL on top, which stays resting at the new price so
             # the book behind the moving price is never left empty.
             residual = config.UNTIL_RESIDUAL_LOT
-            order_lot = lot if lot is not None else _auto_lot(orderbook, side)
+            if lot is not None:
+                order_lot = lot
+            elif consume:
+                order_lot = _level_lot(touch)
+            else:
+                order_lot = config.FALLBACK_LOT
             order_lot = max(1, min(order_lot, config.MAX_LOT_PER_ORDER - residual))
             send_lot = order_lot + residual
 
-            if _can_trade_into(orderbook, side, reference):
-                # A touch level exists — order AT it (best bid/ask) to consume it
-                # and walk the price one level toward the target.
-                step_price = _clamp_price(reference, arb, ara)
+            if consume:
+                step_price = _clamp_price(touch_price, arb, ara)
                 seeded = False
+                how = f"at {touch_label}"
             else:
-                # Empty side — step one tick toward the target and seed a
-                # counter order on the opposite account so the trade can print.
-                # Step from beyond our own side's touch too (sell: below the best
-                # ask, buy: above the best bid), else the counter order would
-                # cross those resting orders instead of sitting at the step price.
-                last_price = reference
+                # Nothing to trade into on the way — manufacture the move: step
+                # one tick toward the target and seed a counter order on the
+                # opposite account there, then trade into it. Step from beyond
+                # our own side's touch too (buy: above the best bid; sell: below
+                # the best ask), else the counter order would cross it instead
+                # of resting at the step price.
+                anchor = last
                 try:
                     if is_buy:
-                        reference = max(reference, _best_bid_price(orderbook))
+                        anchor = max(anchor, _best_bid_price(orderbook))
                     else:
-                        reference = min(reference, _best_ask_price(orderbook))
+                        anchor = min(anchor, _best_ask_price(orderbook))
                 except RuntimeError:
                     pass  # our side is empty too — the last price is the anchor
-                step_price = add_ticks(reference, step)
-                step_price = min(step_price, target) if is_buy else max(step_price, target)
+                step_price = add_ticks(anchor, step)
+                if is_buy:
+                    step_price = min(step_price, target, limit)
+                else:
+                    step_price = max(step_price, target, limit)
                 step_price = _clamp_price(step_price, arb, ara)
                 seeded = counter_bot is not None
+                how = "seeded counter" if seeded else "no counter bot"
                 if seeded:
                     if is_buy:
                         counter_bot.place_sell(code, order_lot, step_price)  # resting ask
@@ -519,42 +621,30 @@ class StockBot:
                 response = self.place_sell(code, send_lot, step_price)
 
             attempts.append({
-                "reference": reference,
+                "last": last,
+                "touch": touch_price,
                 "step_price": step_price,
                 "lot": send_lot,
                 "residual_lot": residual,
                 "seeded_counter": seeded,
                 "response": response,
             })
-            touch_label, cmp, verb = (
-                ("best ask", "<", "buy") if is_buy else ("best bid", ">", "sell")
-            )
-            # On an empty side the reference is the last/detail price, or our own
-            # side's touch when that sits beyond it (e.g. best ask below last).
-            if not seeded:
-                ref_label = touch_label
-            elif reference == last_price:
-                ref_label = "last"
-            else:
-                ref_label = "best bid" if is_buy else "best ask"
-            note = " (seeded counter)" if seeded else ""
             print(
-                f"{code}: {ref_label} {reference} {cmp} target {target} -> {verb} "
-                f"{send_lot} lot @ {step_price}{note}, leaves {residual} "
-                f"(attempt {len(attempts)})"
+                f"{code}: last {last} {cmp} target {target} -> {verb} {send_lot} lot "
+                f"@ {step_price} ({how}), leaves {residual} (attempt {len(attempts)})"
             )
             time.sleep(poll_interval)
 
-        if not reached:  # stopped by max_attempts or time — check where it landed
-            reference, arb, ara = self._price_and_band(code, self.get_orderbook(code), side)
-            target = _clamp_price(target_price, arb, ara)
-            reached = (reference >= target) if is_buy else (reference <= target)
+        if not reached:  # stopped by max_attempts / time / stall — where did it land?
+            _book, _touch, last, arb, ara, _ignored = self._until_state(code, side)
+            reached = at_target(last, _clamp_price(target_price, arb, ara))
 
         return {
             "code": code,
             "target_price": target_price,
             "reached": reached,
             "timed_out": timed_out and not reached,
+            "stalled": stalled and not reached,
             "orders_placed": len(attempts),
             "attempts": attempts,
         }

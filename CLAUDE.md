@@ -100,6 +100,23 @@ defaults to the **volume at the best ask** each iteration (clears one level per
 order); pass a number to force a fixed lot. CLI: `--until`, `--interval`,
 `--max-attempts`. `_best_ask_level`/`_best_bid_level` expose the full level (price+lot).
 
+### --until: band filter + stall guard
+`_until` reads the book via `_until_state()` → `(book, touch, last, ARB, ARA,
+band_ignored)`. If the price-detail band contains `last`, the book is limited to
+[ARB, ARA] (`_within_band`) — stale orders outside the band can't trade. If it does
+NOT contain `last` (seen on staging: trades print below the reported ARB), the band
+is ignored for that run (no clamp/filter, one warning printed).
+- **Max ticks**: no order is priced more than `UNTIL_MAX_TICKS` (default 10) ticks
+  from `last` — the exchange rejects it. A touch beyond that is bridged with
+  one-tick counter steps until it's within range.
+- **Reached = the LAST price** (price-detail `price`) is at the target (>= for buy,
+  <= for sell) — not the touch: a resting ask at the target doesn't move the price.
+- **Consume** the touch (order AT it) only when it lies between the price and the
+  target (buy: best ask <= target; sell: best bid >= target). Otherwise step one
+  tick from `last` (beyond our own side's touch) and seed a counter order.
+- **Stall guard**: if (last, touch price, touch volume) is unchanged for
+  `UNTIL_STALL_LIMIT` (default 3) orders in a row, it stops (`stalled`).
+
 ### Sell side (mirror of buy)
 `_best_bid_price` reads `result.bid.items` (highest price = best bid).
 `sell_ticks_below_bid(code, lot, ticks=5)`: best bid → `add_ticks(bid, -ticks)` → `sell()`.

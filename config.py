@@ -119,6 +119,14 @@ CHUNK_RETRY_DELAY_SECONDS = float(_get("AJAIB_CHUNK_RETRY_DELAY_SECONDS", "1"))
 # book behind the moving price is never left empty.
 UNTIL_RESIDUAL_LOT = int(_get("AJAIB_UNTIL_RESIDUAL_LOT", "100"))
 
+# --until: the exchange rejects an order priced more than this many ticks from
+# the current (last) price, so no --until order is priced further than this.
+UNTIL_MAX_TICKS = int(_get("AJAIB_UNTIL_MAX_TICKS", "10"))
+
+# --until: stop when the price (and the volume at the touch) hasn't moved for
+# this many orders in a row — the orders aren't trading, so more won't help.
+UNTIL_STALL_LIMIT = int(_get("AJAIB_UNTIL_STALL_LIMIT", "3"))
+
 # --- Random trading mode (--random) ----------------------------------------
 # Each order: a random 1-5 ticks above OR below the reference price, a random
 # lot in [MIN, MAX], repeated every INTERVAL seconds (buy + sell in parallel).

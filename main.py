@@ -181,6 +181,8 @@ def run_until(
         status = "reached"
     elif result["timed_out"]:
         status = f"NOT reached ({duration:g}s time limit)"
+    elif result["stalled"]:
+        status = "NOT reached (price stopped moving — orders not trading)"
     else:
         status = "NOT reached (--max-attempts cap hit)"
     print(

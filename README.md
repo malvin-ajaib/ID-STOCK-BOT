@@ -191,7 +191,21 @@ toward the target **level by level**:
   **plus `AJAIB_UNTIL_RESIDUAL_LOT` (default 100) lots**. The extra lots don't
   match, so they stay resting at the price just reached — selling down leaves a
   100-lot ask at each tick walked (4070, 4060, …), buying up leaves bids — and the
-  book behind the moving price is never empty. Log: `sell 1100 lot @ 4070 …, leaves 100`. This uses **both accounts**: sell-until trades on
+  book behind the moving price is never empty. Log: `sell 1100 lot @ 4070 …, leaves 100`.
+- **Max 10 ticks from the price.** No order is priced more than
+  `AJAIB_UNTIL_MAX_TICKS` (default 10) ticks from the last price — the exchange
+  rejects those. A best ask/bid further away is reached by one-tick counter steps.
+- **ARB/ARA band.** When the price-detail band contains the current price, levels
+  outside it are ignored (they can't trade). When it doesn't contain the price
+  (seen on staging: trades below the reported ARB), the band is ignored for the run
+  and a warning is printed.
+- **Done when the PRICE gets there.** It stops when the last traded price reaches
+  the target — not when the best ask/bid does (a resting order at the target
+  doesn't move the price). It only trades into a level between the price and the
+  target; a level beyond the target is left alone and counter orders are used.
+- **Stops when stuck.** If the price (and the volume at the best level) doesn't move
+  for `AJAIB_UNTIL_STALL_LIMIT` (default 3) orders in a row, the orders aren't
+  trading, so it stops instead of placing more. This uses **both accounts**: sell-until trades on
   account 2 and seeds bids from account 1; buy-until trades on account 1 and seeds
   asks from account 2.
 
