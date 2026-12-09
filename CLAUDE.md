@@ -21,6 +21,12 @@ data (order book), and places/queries orders. All interaction is plain HTTP via
    terminals running the same account reuse one session instead of each logging in
    fresh. `--force-login` ignores the cache. A 401 refreshes and updates the cache;
    if another process already refreshed, the cached token is adopted instead.
+   The path is `AJAIB_SESSION_FILE` (default `.session.json`; `~` expanded) — CI
+   points concurrent builds at one shared file outside the workspace. Every
+   check/login/refresh/save runs under `auth._session_lock()` (flock on
+   `<SESSION_FILE>.lock` + a re-entrant thread lock), so only one process logs in
+   or refreshes at a time and the rest adopt its session. Saves use a unique temp
+   file (mkstemp, 0600) + atomic rename, re-reading the store under the lock.
 4. **The main buy flow always executes** (no dry run). `buy_ticks_above_ask()`
    places the order every call.
 

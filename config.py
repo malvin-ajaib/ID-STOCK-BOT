@@ -20,8 +20,12 @@ BASE_DIR = Path(__file__).resolve().parent
 API_LOG_FILE = BASE_DIR / "api.logs"
 
 # Cached login sessions (per account), shared across concurrent runs so multiple
-# terminals reuse one session instead of each logging in fresh.
-SESSION_FILE = BASE_DIR / ".session.json"
+# terminals reuse one session instead of each logging in fresh. Point
+# AJAIB_SESSION_FILE at one path outside the checkout (e.g. on a CI agent) to
+# share a session between concurrent builds that each have their own workspace.
+SESSION_FILE = Path(
+    os.path.expanduser(os.getenv("AJAIB_SESSION_FILE") or str(BASE_DIR / ".session.json"))
+)
 
 
 def _get(name: str, default: str) -> str:

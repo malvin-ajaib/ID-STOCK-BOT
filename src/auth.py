@@ -4,16 +4,61 @@ Sessions are persisted to config.SESSION_FILE keyed by account email, so multipl
 terminals running the same account reuse ONE session instead of each logging in
 fresh (which could invalidate the others). A 401 refreshes the token and updates
 the cache; pass force=True (--force-login) to ignore the cache and log in again.
+
+Concurrency: every read-check-login/refresh-save sequence runs under
+``_session_lock()`` — an exclusive lock on ``<SESSION_FILE>.lock`` (flock, so it
+works across processes, e.g. concurrent Jenkins builds sharing one session file
+via AJAIB_SESSION_FILE) plus a re-entrant thread lock (the --random threads).
+So only one process logs in / refreshes at a time; the others wait, then adopt
+the session it saved instead of logging in again (which could kick it out).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import tempfile
+import threading
 import time
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import config
 from src.client import ApiClient, ApiError
+
+try:
+    import fcntl  # POSIX only; on Windows the lock is in-process only
+except ImportError:  # pragma: no cover
+    fcntl = None
+
+_thread_lock = threading.RLock()
+_lock_depth = 0
+_lock_fh = None
+
+
+@contextlib.contextmanager
+def _session_lock() -> Iterator[None]:
+    """Exclusive, re-entrant lock over the session store (threads + processes)."""
+    global _lock_depth, _lock_fh
+    with _thread_lock:
+        if _lock_depth == 0 and fcntl is not None:
+            try:
+                config.SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+                _lock_fh = open(f"{config.SESSION_FILE}.lock", "a")
+                fcntl.flock(_lock_fh, fcntl.LOCK_EX)  # blocks until free
+            except OSError:
+                _lock_fh = None  # locking must never break auth
+        _lock_depth += 1
+        try:
+            yield
+        finally:
+            _lock_depth -= 1
+            if _lock_depth == 0 and _lock_fh is not None:
+                try:
+                    fcntl.flock(_lock_fh, fcntl.LOCK_UN)
+                    _lock_fh.close()
+                except OSError:
+                    pass
+                _lock_fh = None
 
 
 def _load_store() -> dict:
@@ -25,16 +70,32 @@ def _load_store() -> dict:
 
 
 def _save_entry(email: str, entry: dict) -> None:
-    """Persist one account's session, atomically, preserving other accounts."""
-    store = _load_store()
-    store[email] = entry
-    tmp = f"{config.SESSION_FILE}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(store, fh, indent=2)
-        os.replace(tmp, config.SESSION_FILE)  # atomic; safe for concurrent readers
-    except OSError:
-        pass  # caching must never break auth
+    """Persist one account's session, atomically, preserving other accounts.
+
+    Under the session lock, the store is re-read right before writing, so a
+    concurrent save of another account is never lost. Each save writes its own
+    temp file (mkstemp, mode 0600) and renames it over the store, so readers
+    never see a half-written file and concurrent writers can't collide.
+    """
+    with _session_lock():
+        store = _load_store()
+        store[email] = entry
+        try:
+            config.SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(
+                dir=config.SESSION_FILE.parent,
+                prefix=f"{config.SESSION_FILE.name}.", suffix=".tmp",
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(store, fh, indent=2)
+                os.replace(tmp, config.SESSION_FILE)  # atomic
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+        except OSError:
+            pass  # caching must never break auth
 
 
 def _load_entry(email: str) -> Optional[dict]:
@@ -159,6 +220,11 @@ def refresh_token(client: ApiClient, account: dict) -> Optional[str]:
     token for a new access token and update the cache. Returns the new token or
     None if refresh isn't possible.
     """
+    with _session_lock():
+        return _refresh_token_locked(client, account)
+
+
+def _refresh_token_locked(client: ApiClient, account: dict) -> Optional[str]:
     email = account["email"]
 
     # Another terminal may have already refreshed — reuse its token if so.
@@ -207,16 +273,19 @@ def refresh_or_relogin(client: ApiClient, account: dict) -> Optional[str]:
     on a 401 — the client guards it so the login/validate calls made here cannot
     recurse, bounding recovery to: 401 -> refresh (fail) -> re-login (fail) -> stop.
     """
-    token = refresh_token(client, account)
-    if token:
-        return token
+    # One lock around refresh AND re-login: a concurrent process that hit the
+    # same 401 waits here, then adopts the token this one saved.
+    with _session_lock():
+        token = refresh_token(client, account)
+        if token:
+            return token
 
-    # Refresh failed (no refresh token, expired, or rejected) — log in again.
-    try:
-        session = authenticate(client, account)
-    except (ApiError, RuntimeError):
-        return None
-    return session.get("token")
+        # Refresh failed (no refresh token, expired, or rejected) — log in again.
+        try:
+            session = authenticate(client, account)
+        except (ApiError, RuntimeError):
+            return None
+        return session.get("token")
 
 
 def authenticate(client: ApiClient, account: dict) -> dict:
@@ -246,12 +315,15 @@ def ensure_authenticated(client: ApiClient, account: dict, force: bool = False) 
     """Reuse this account's cached session if present; otherwise log in fresh.
 
     ``force=True`` (--force-login) ignores the cache and re-authenticates.
+    Runs under the session lock, so concurrent starts log in only once: the
+    first logs in and saves; the rest wait, then reuse that cached session.
     """
-    if not force:
-        cached = _load_entry(account["email"])
-        if cached:
-            client.set_token(cached["token"])
-            client.refresh_jwt = cached.get("refresh_token")
-            client.ajaib_id = cached.get("ajaib_id")
-            return cached
-    return authenticate(client, account)
+    with _session_lock():
+        if not force:
+            cached = _load_entry(account["email"])
+            if cached:
+                client.set_token(cached["token"])
+                client.refresh_jwt = cached.get("refresh_token")
+                client.ajaib_id = cached.get("ajaib_id")
+                return cached
+        return authenticate(client, account)
